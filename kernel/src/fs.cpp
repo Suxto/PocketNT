@@ -4,11 +4,18 @@
 #include "spawn.hpp"
 
 #include <dirent.h>
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/inotify.h>
 #include <sys/statfs.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef FS_CASEFOLD_FL
+#define FS_CASEFOLD_FL 0x40000000
+#endif
 
 #include <mutex>
 #include <unordered_map>
@@ -28,10 +35,22 @@ const std::string& host_name() {
 static std::string g_root;
 static std::vector<Volume> g_volumes = {{u'C', 3, "", u"Windows", false, true}, {u'Z', 9, "", u"Android", false, true}};
 
+static bool is_casefold_dir(const std::string& path) {
+    if (path.empty()) return false;
+    int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return false;
+    int flags = 0;
+    bool cf = (::ioctl(fd, FS_IOC_GETFLAGS, &flags) == 0) && ((flags & FS_CASEFOLD_FL) != 0);
+    ::close(fd);
+    return cf;
+}
+
 void fs_init(const std::string& root) {
     g_root = root;
     while (g_root.size() > 1 && g_root.back() == '/') g_root.pop_back();
     g_volumes[0].host = g_root;
+    g_volumes[0].casefold = is_casefold_dir(g_root);
+    if (g_volumes[0].casefold) PN_INFO("[fs] %s uses kernel casefold", g_root.c_str());
     g_volumes.back().label = widen(host_name());
     if (!read_case_table(g_root + "/Windows/System32/l_intl.nls")) PN_INFO("[fs] no l_intl.nls: only a to z are the same in any case");
     if (access("/", R_OK) != 0) g_volumes.back().listed = false;  // an app may not look there
@@ -52,6 +71,7 @@ bool add_drive(const std::string& spec, bool optical) {
         v.host.resize(at);
     }
     while (v.host.size() > 1 && v.host.back() == '/') v.host.pop_back();
+    v.casefold = is_casefold_dir(v.host);
     for (Volume& o : g_volumes) {
         if (o.letter == v.letter) return false;
         if (o.letter == u'Z' && !optical) o.listed = false;
@@ -380,6 +400,25 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct 
     out.parent_exists = true;
     bool found = lstat(cur.c_str(), &sb) == 0;
     if (!found && !comps.empty()) {
+        // When the host volume uses kernel casefold (f2fs/ext4 FS_CASEFOLD_FL), lstat()
+        // already performed a case-insensitive lookup: a miss means the entry truly does
+        // not exist in any case, so we skip opendir/readdir/inotify completely.
+        if (volume->casefold) {
+            for (const auto& comp : comps) {
+                if (std::any_of(comp.begin(), comp.end(), [](char16_t c) {
+                        return c < 32 || std::u16string_view(u"\"*<>?|").find(c) != std::u16string_view::npos;
+                    })) {
+                    out.host.clear();
+                    return st::OBJECT_NAME_INVALID;
+                }
+            }
+            std::string dir = cur.substr(0, cur.rfind('/'));
+            struct stat parent;
+            bool have_parent = stat(dir.empty() ? "/" : dir.c_str(), &parent) == 0;
+            out.host = std::move(cur);
+            out.parent_exists = have_parent;
+            return have_parent ? st::SUCCESS : st::OBJECT_PATH_NOT_FOUND;
+        }
         // Often only the leaf is missing or has different case. If the parent
         // matches, use its metadata for the directory listing straight away.
         std::string dir = cur.substr(0, cur.rfind('/'));

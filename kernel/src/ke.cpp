@@ -1,5 +1,7 @@
 #include "crash.hpp"
 #include "ke.hpp"
+
+#include "nt/ntsync.hpp"
 #include "boot.hpp"
 
 #include <errno.h>
@@ -359,6 +361,7 @@ static void adopt(Cell* c, const std::shared_ptr<Object>& o) {
 
 bool share(const std::shared_ptr<Object>& o) {
     if (o->cell) return true;
+    o->detach_ntsync();
     Guard g;
     if (g_detached) return false;
     Cell* c = nullptr;
@@ -422,9 +425,9 @@ std::shared_ptr<Object> proxy(Cell* c) {
         if (auto o = it->second.lock()) return o;
     std::shared_ptr<Object> o;
     switch (c->type) {
-        case ObjType::Event: o = std::make_shared<Event>(c->manual, c->state); break;
-        case ObjType::Semaphore: o = std::make_shared<Semaphore>(c->count, c->max); break;
-        case ObjType::Mutant: o = std::make_shared<Mutant>(); break;
+        case ObjType::Event: o = std::make_shared<Event>(c->manual, c->state, false); break;
+        case ObjType::Semaphore: o = std::make_shared<Semaphore>(c->count, c->max, false); break;
+        case ObjType::Mutant: o = std::make_shared<Mutant>(0, 0, false); break;
         case ObjType::Section: {
             auto s = std::make_shared<Section>();
             s->size = c->size;
@@ -501,6 +504,13 @@ void release(Cell* c) {
 }
 
 void thread_ended(u64 tid) {
+    if (ntsync::available()) {
+        for (auto& [h, e] : handles().snapshot()) {
+            if (e.obj && e.obj->type == ObjType::Mutant && !e.obj->cell && e.obj->ntsync_fd >= 0) {
+                ntsync::mutex_kill(e.obj->ntsync_fd, static_cast<u32>(tid));
+            }
+        }
+    }
     Guard g;
     Slots wake;
     for (Cell* c = state().cells; c; c = c->next)

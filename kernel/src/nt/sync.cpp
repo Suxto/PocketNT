@@ -1,8 +1,10 @@
 // Handles, synchronization objects and waits.
 #include <sched.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <chrono>
+#include <limits>
 #include <string_view>
 
 #include "../boot.hpp"
@@ -12,6 +14,7 @@
 #include "../vm.hpp"
 #include "alpc.hpp"
 #include "afd.hpp"
+#include "ntsync.hpp"
 #include "token.hpp"
 #include "../win32k/session.hpp"
 #include "accounts.hpp"
@@ -232,6 +235,20 @@ static NTSTATUS event_op(Call& c, int op, bool tells = true) {  // 0 set, 1 rese
     NTSTATUS s;
     auto ev = ref_as<Event>(c.arg(0), ObjType::Event, s);
     if (!ev) return s;
+    if (!ev->cell && ev->ntsync_fd >= 0 && !making_accounts()) {
+        u32 prev = 0;
+        bool ok = op == 0 ? ntsync::event_set(ev->ntsync_fd, &prev)
+                : op == 1 ? ntsync::event_reset(ev->ntsync_fd, &prev)
+                          : ntsync::event_pulse(ev->ntsync_fd, &prev);
+        if (ok) {
+            if (tells && c.arg(1)) *gp<u32>(c.arg(1)) = prev;
+            if (op != 1 && (ev->watched.load(std::memory_order_seq_cst) || ev->waits.load(std::memory_order_seq_cst) > 0)) {
+                std::lock_guard lk(wait_mutex());
+                wake_object(*ev);
+            }
+            return st::SUCCESS;
+        }
+    }
     std::lock_guard lk(wait_mutex());
     if (tells && c.arg(1)) *gp<u32>(c.arg(1)) = ev->get();
     ev->set(op != 1);
@@ -247,6 +264,10 @@ NTSYS(NtClearEvent) {
     NTSTATUS s;
     auto ev = ref_as<Event>(c.arg(0), ObjType::Event, s);
     if (!ev) return s;
+    if (!ev->cell && ev->ntsync_fd >= 0) {
+        ntsync::event_reset(ev->ntsync_fd);
+        return st::SUCCESS;
+    }
     std::lock_guard lk(wait_mutex());
     ev->set(false);
     return st::SUCCESS;
@@ -259,6 +280,15 @@ NTSYS(NtQueryEvent) {
     auto ev = ref_as<Event>(c.arg(0), ObjType::Event, s);
     if (!ev) return s;
     if (c.arg32(1) != 0 || c.arg32(3) < 8) return st::INVALID_INFO_CLASS;
+    if (!ev->cell && ev->ntsync_fd >= 0) {
+        bool man = ev->manual, sig = false;
+        if (ntsync::event_read(ev->ntsync_fd, &man, &sig)) {
+            *gp<u32>(c.arg(2)) = man ? 0 : 1;
+            *gp<u32>(c.arg(2) + 4) = sig ? 1 : 0;
+            if (c.arg(4)) *gp<u32>(c.arg(4)) = 8;
+            return st::SUCCESS;
+        }
+    }
     std::lock_guard lk(wait_mutex());
     *gp<u32>(c.arg(2)) = ev->manual ? 0 : 1;
     *gp<u32>(c.arg(2) + 4) = ev->get();
@@ -270,12 +300,7 @@ NTSYS(NtCreateMutant) {
     bool owned = c.flag(3);
     u64 me = c.th->tid;
     return create_named<Mutant>(c, c.arg(0), c.arg32(1), c.arg(2), ObjType::Mutant, [&] {
-        auto m = std::make_shared<Mutant>();
-        if (owned) {
-            m->owner = me;
-            m->recursion = 1;
-        }
-        return m;
+        return std::make_shared<Mutant>(owned ? me : 0, owned ? 1u : 0u);
     });
 }
 
@@ -288,6 +313,15 @@ NTSYS(NtReleaseMutant) {
     NTSTATUS s;
     auto m = ref_as<Mutant>(c.arg(0), ObjType::Mutant, s);
     if (!m) return s;
+    if (!m->cell && m->ntsync_fd >= 0) {
+        if (!ntsync::mutex_unlock(m->ntsync_fd, static_cast<u32>(c.th->tid), out_ptr<i32>(c.arg(1))))
+            return st::MUTANT_NOT_OWNED;
+        if (m->watched.load(std::memory_order_seq_cst) || m->waits.load(std::memory_order_seq_cst) > 0) {
+            std::lock_guard lk(wait_mutex());
+            wake_object(*m);
+        }
+        return st::SUCCESS;
+    }
     std::lock_guard lk(wait_mutex());
     return m->drop(c.th->tid, out_ptr<i32>(c.arg(1))) ? st::SUCCESS : st::MUTANT_NOT_OWNED;
 }
@@ -312,6 +346,16 @@ NTSYS(NtReleaseSemaphore) {
     auto sem = ref_as<Semaphore>(c.arg(0), ObjType::Semaphore, s);
     if (!sem) return s;
     int32_t n = static_cast<int32_t>(c.arg32(1));
+    if (!sem->cell && sem->ntsync_fd >= 0) {
+        if (n <= 0) return st::SEMAPHORE_LIMIT_EXCEEDED;
+        if (!ntsync::sem_release(sem->ntsync_fd, static_cast<u32>(n), out_ptr<i32>(c.arg(2))))
+            return st::SEMAPHORE_LIMIT_EXCEEDED;
+        if (sem->watched.load(std::memory_order_seq_cst) || sem->waits.load(std::memory_order_seq_cst) > 0) {
+            std::lock_guard lk(wait_mutex());
+            wake_object(*sem);
+        }
+        return st::SUCCESS;
+    }
     std::lock_guard lk(wait_mutex());
     return sem->add(n, out_ptr<i32>(c.arg(2))) ? st::SUCCESS : st::SEMAPHORE_LIMIT_EXCEEDED;
 }
@@ -324,6 +368,15 @@ NTSYS(NtQuerySemaphore) {
     if (!sem) return s;
     if (c.arg32(1) != 0) return st::INVALID_INFO_CLASS;
     if (c.arg32(3) != 8) return st::INFO_LENGTH_MISMATCH;
+    if (!sem->cell && sem->ntsync_fd >= 0) {
+        i32 cnt = 0, mx = sem->max;
+        if (ntsync::sem_read(sem->ntsync_fd, &cnt, &mx)) {
+            *gp<i32>(c.arg(2)) = cnt;
+            *gp<i32>(c.arg(2) + 4) = mx;
+            if (c.arg(4)) *gp<u32>(c.arg(4)) = 8;
+            return st::SUCCESS;
+        }
+    }
     std::lock_guard lk(wait_mutex());
     *gp<i32>(c.arg(2)) = sem->value();
     *gp<i32>(c.arg(2) + 4) = sem->max;
@@ -387,8 +440,95 @@ static std::optional<NTSTATUS> look(Call& c, std::unique_lock<std::mutex>& lk, W
     return std::nullopt;
 }
 
+static u64 monotonic_ns_now() {
+    timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<u64>(ts.tv_sec) * 1000000000ull + static_cast<u64>(ts.tv_nsec);
+}
+
+static std::optional<NTSTATUS> wait_objects_ntsync(Call& c, const std::vector<std::shared_ptr<Object>>& objs, bool all,
+                                                   bool alertable, u64 timeout_ptr, bool poll) {
+    if (!ntsync::available() || objs.empty() || objs.size() > 64) return std::nullopt;
+    u32 fds[64];
+    for (size_t i = 0; i < objs.size(); ++i) {
+        Object* o = objs[i].get();
+        if (o->cell || o->ntsync_fd < 0) return std::nullopt;
+        fds[i] = static_cast<u32>(o->ntsync_fd);
+    }
+    Thread* me = c.th;
+    u32 owner_tid = me ? static_cast<u32>(me->tid) : 0;
+    u64 timeout_ns = std::numeric_limits<u64>::max();
+    if (poll) {
+        timeout_ns = 0;
+    } else if (timeout_ptr) {
+        constexpr int64_t longest = 864000000000ll * 36500;
+        int64_t t = *gp<int64_t>(timeout_ptr);
+        int64_t rel_100ns = t < 0 ? -std::max(t, -longest) : std::max<int64_t>(0, t - static_cast<int64_t>(system_time_100ns()));
+        if (rel_100ns <= 0) {
+            timeout_ns = 0;
+        } else {
+            u64 add_ns = static_cast<u64>(std::min(rel_100ns, longest)) * 100ull;
+            u64 now = monotonic_ns_now();
+            timeout_ns = (now > std::numeric_limits<u64>::max() - add_ns) ? std::numeric_limits<u64>::max() : now + add_ns;
+        }
+    }
+    u32 alert_fd = 0;
+    if (me && (alertable || timeout_ns != 0)) {
+        if (me->ntsync_alert_fd < 0) {
+            std::lock_guard lk(wait_mutex());
+            if (me->ntsync_alert_fd < 0) me->ntsync_alert_fd = ntsync::create_event(true, false);
+        }
+        if (me->ntsync_alert_fd >= 0) alert_fd = static_cast<u32>(me->ntsync_alert_fd);
+    }
+
+    for (;;) {
+        if (me && ends_in_call(*me)) return st::THREAD_IS_TERMINATING;
+        if (alertable && me && (me->alerted || !me->apcs.empty())) {
+            std::unique_lock lk(wait_mutex());
+            if (alert_fd) ntsync::event_reset(static_cast<int>(alert_fd));
+            if (ends_in_call(*me)) return st::THREAD_IS_TERMINATING;
+            if (!me->apcs.empty()) {
+                lk.unlock();
+                if (deliver_apc(c.uc, st::USER_APC)) c.replaced = true;
+                return st::USER_APC;
+            }
+            if (me->alerted) {
+                me->alerted = false;
+                return st::ALERTED;
+            }
+        }
+        u32 idx = 0;
+        int r = ntsync::wait(fds, static_cast<u32>(objs.size()), all, owner_tid, timeout_ns, alert_fd, idx);
+        if (r == 0) {
+            if (alert_fd && idx == objs.size()) {
+                if (me) {
+                    std::unique_lock lk(wait_mutex());
+                    ntsync::event_reset(static_cast<int>(alert_fd));
+                    if (ends_in_call(*me)) return st::THREAD_IS_TERMINATING;
+                    if (alertable && !me->apcs.empty()) {
+                        lk.unlock();
+                        if (deliver_apc(c.uc, st::USER_APC)) c.replaced = true;
+                        return st::USER_APC;
+                    }
+                    if (alertable && me->alerted) {
+                        me->alerted = false;
+                        return st::ALERTED;
+                    }
+                }
+                continue;
+            }
+            return all ? st::SUCCESS : static_cast<NTSTATUS>(idx);
+        }
+        if (r == 1) return all ? st::ABANDONED : static_cast<NTSTATUS>(st::ABANDONED + idx);
+        if (r == 2) return st::TIMEOUT;
+        if (r == 3) continue;  // EINTR
+        return std::nullopt;   // error: fall back to userspace wait_objects
+    }
+}
+
 static NTSTATUS wait_objects(Call& c, const std::vector<std::shared_ptr<Object>>& objs, bool all, bool alertable,
                              u64 timeout_ptr, bool poll = false) {
+    if (auto fast = wait_objects_ntsync(c, objs, all, alertable, timeout_ptr, poll)) return *fast;
     Clock::time_point deadline;
     bool timed = deadline_of(timeout_ptr, deadline);
     if (poll) {

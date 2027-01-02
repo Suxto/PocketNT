@@ -27,6 +27,7 @@ struct Volume {
     bool removable;  // no recycle bin on it
     bool listed;     // among the drives; the others can be used all the same
     bool optical = false;  // the drive for disc images (nt/disc.cpp), which is there while it has one
+    bool casefold = false; // host directory has kernel FS_CASEFOLD_FL (f2fs/ext4 case-insensitive)
 
     std::u16string drive() const { return {letter, u':'}; }
     std::u16string device() const;

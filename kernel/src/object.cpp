@@ -7,6 +7,7 @@
 #include <algorithm>
 
 #include "ke.hpp"
+#include "nt/ntsync.hpp"
 #include "thread.hpp"
 
 namespace pn {
@@ -32,7 +33,7 @@ static std::vector<ObjectWakeup*> g_wakeups;  // guarded by wait_mutex()
 
 static void count_waits(const std::vector<std::shared_ptr<Object>>* objects, u32 by) {
     if (objects)
-        for (auto& o : *objects) o->waits += by;
+        for (auto& o : *objects) o->waits.fetch_add(by, std::memory_order_seq_cst);
 }
 
 ObjectWakeup::ObjectWakeup(std::atomic<u32>* s, const std::vector<std::shared_ptr<Object>>* objs, Thread* a)
@@ -83,7 +84,7 @@ bool Waiter::give_up() {
 }
 
 void enlist_waiters(Object& o) {
-    for (Waiter* w = o.waits ? g_oldest : nullptr; w; w = w->prev)
+    for (Waiter* w = o.waits.load(std::memory_order_relaxed) ? g_oldest : nullptr; w; w = w->prev)
         if (w->takes && !w->taken && std::any_of(w->objects->begin(), w->objects->end(), [&](auto& x) { return x.get() == &o; }))
             ke::enlist(w->shared, *w->objects, w->all, w->thread ? w->thread->tid : 0);
 }
@@ -95,6 +96,10 @@ void Waiter::join() {
     (next ? next->prev : g_oldest) = this;
     g_waiters = this;
     count_waits(objects, 1);
+    // Dekker re-check after publishing waits: an ntsync lock-free signaler may have signaled before seeing waits > 0.
+    if (takes && objects && std::any_of(objects->begin(), objects->end(), [](auto& o) { return !o->cell && o->ntsync_fd >= 0; })) {
+        if (take()) return;
+    }
     if (!takes || std::none_of(objects->begin(), objects->end(), [](auto& o) { return o->cell != nullptr; })) return;
     ke::Guard g;  // nobody signals one of them between this look and its place among those who wait
     if (!take()) ke::enlist(shared, *objects, all, thread ? thread->tid : 0);
@@ -160,6 +165,7 @@ bool take_signaled(const std::vector<std::shared_ptr<Object>>& objects, bool all
     bool shared = false;
     for (auto& o : objects) shared |= o->cell != nullptr;
     ke::Guard g(shared);  // looking and taking are one step for every process
+    u32 tid = thread ? static_cast<u32>(thread->tid) : 0;
     auto ready = [&](Object* o) { return !o->waitable() || o->signaled(thread); };
     if (all) {
         for (auto& o : objects)
@@ -169,8 +175,21 @@ bool take_signaled(const std::vector<std::shared_ptr<Object>>& objects, bool all
         return true;
     }
     for (size_t i = 0; i < objects.size(); ++i) {
-        if (!ready(objects[i].get())) continue;
-        objects[i]->consume(thread);
+        Object* o = objects[i].get();
+        if (!o->cell && o->ntsync_fd >= 0) {
+            int r = ntsync::try_acquire(o->ntsync_fd, tid);
+            if (r == 0) {
+                result = static_cast<NTSTATUS>(i);
+                return true;
+            }
+            if (r == 1) {
+                result = static_cast<NTSTATUS>(st::ABANDONED + i);
+                return true;
+            }
+            continue;
+        }
+        if (!ready(o)) continue;
+        o->consume(thread);
         result = static_cast<NTSTATUS>(i);
         return true;
     }
@@ -179,7 +198,7 @@ bool take_signaled(const std::vector<std::shared_ptr<Object>>& objects, bool all
 
 void wake_object(Object& o) {
     // Most signals are for nobody. Another object may stand for the same one of another process: then it is not known.
-    u32 left = o.cell ? ~0u : o.waits;
+    u32 left = o.cell ? ~0u : o.waits.load(std::memory_order_relaxed);
     auto among = [&](auto& objects) {
         return std::any_of(objects.begin(), objects.end(), [&](auto& x) { return x.get() == &o || (o.cell && x->cell == o.cell); });
     };
@@ -218,6 +237,9 @@ void wake_alerted(Thread& t) {
 }
 
 void wake_thread(Thread& t) {
+    if (t.ntsync_alert_fd >= 0 && (t.ending || t.alerted || !t.apcs.empty())) {
+        ntsync::event_set(t.ntsync_alert_fd);
+    }
     for (Waiter* w = g_waiters; w; w = w->next)
         if (w->thread == &t || w->alert == &t) wake(*w);
     for (ObjectWakeup* w : g_wakeups)
@@ -225,8 +247,33 @@ void wake_thread(Thread& t) {
     if (t.waits_for_mail) ke::mail_self();
 }
 
+void Object::detach_ntsync() {
+    if (ntsync_fd < 0) return;
+    if (type == ObjType::Event) {
+        bool m = false, s = false;
+        if (ntsync::event_read(ntsync_fd, &m, &s)) static_cast<Event*>(this)->local = s;
+    } else if (type == ObjType::Semaphore) {
+        i32 cnt = 0, mx = 0;
+        if (ntsync::sem_read(ntsync_fd, &cnt, &mx)) static_cast<Semaphore*>(this)->count = cnt;
+    } else if (type == ObjType::Mutant) {
+        u32 ow = 0, rc = 0;
+        if (ntsync::mutex_read(ntsync_fd, &ow, &rc)) {
+            auto* m = static_cast<Mutant*>(this);
+            m->owner = ow;
+            m->recursion = rc;
+        }
+    }
+    ::close(ntsync_fd);
+    ntsync_fd = -1;
+}
+
 Object::~Object() {
+    if (ntsync_fd >= 0) ::close(ntsync_fd);
     if (cell) ke::release(cell);
+}
+
+Thread::~Thread() {
+    if (ntsync_alert_fd >= 0) ::close(ntsync_alert_fd);
 }
 
 void signal_changed(Object& o) {
@@ -244,9 +291,25 @@ u32 Process::status() const {
     return cell->exit_status;
 }
 
-bool Event::get() const { return cell ? cell->state : local; }
+Event::Event(bool manual, bool state, bool use_ntsync) : Object(ObjType::Event), manual(manual), local(state) {
+    if (use_ntsync && ntsync::available()) ntsync_fd = ntsync::create_event(manual, state);
+}
+
+bool Event::get() const {
+    if (!cell && ntsync_fd >= 0) {
+        bool m = manual, s = local;
+        if (ntsync::event_read(ntsync_fd, &m, &s)) return s;
+    }
+    return cell ? cell->state : local;
+}
 
 void Event::set(bool on) {
+    if (!cell && ntsync_fd >= 0) {
+        if (on) ntsync::event_set(ntsync_fd);
+        else ntsync::event_reset(ntsync_fd);
+        if (on && (watched.load(std::memory_order_seq_cst) || waits.load(std::memory_order_seq_cst) > 0)) wake_object(*this);
+        return;
+    }
     if (cell) {
         ke::Guard g;
         cell->state = on;
@@ -259,13 +322,44 @@ void Event::set(bool on) {
 
 void Event::consume(Thread*) {
     if (manual) return;
+    if (!cell && ntsync_fd >= 0) {
+        ntsync::try_acquire(ntsync_fd, 0);
+        return;
+    }
     if (cell) cell->state = false;
     else local = false;
 }
 
+Semaphore::Semaphore(int32_t count, int32_t max, bool use_ntsync) : Object(ObjType::Semaphore), count(count), max(max) {
+    if (use_ntsync && ntsync::available() && max > 0 && count >= 0)
+        ntsync_fd = ntsync::create_semaphore(static_cast<u32>(count), static_cast<u32>(max));
+}
+
 int32_t& Semaphore::value() const { return cell ? cell->count : const_cast<int32_t&>(count); }
 
+int32_t Semaphore::read_count() const {
+    if (!cell && ntsync_fd >= 0) {
+        i32 c = count, mx = max;
+        if (ntsync::sem_read(ntsync_fd, &c, &mx)) return c;
+    }
+    return value();
+}
+
+void Semaphore::consume(Thread*) {
+    if (!cell && ntsync_fd >= 0) {
+        ntsync::try_acquire(ntsync_fd, 0);
+        return;
+    }
+    --value();
+}
+
 bool Semaphore::add(int32_t n, int32_t* before) {
+    if (!cell && ntsync_fd >= 0) {
+        if (n <= 0) return false;
+        if (!ntsync::sem_release(ntsync_fd, static_cast<u32>(n), before)) return false;
+        if (watched.load(std::memory_order_seq_cst) || waits.load(std::memory_order_seq_cst) > 0) wake_object(*this);
+        return true;
+    }
     ke::Guard g(cell != nullptr);
     int32_t& v = value();
     if (n <= 0 || v > max - n) return false;
@@ -275,8 +369,27 @@ bool Semaphore::add(int32_t n, int32_t* before) {
     return true;
 }
 
-u64 Mutant::owner_now() const { return cell ? cell->owner : owner; }
-u32 Mutant::depth() const { return cell ? cell->recursion : recursion; }
+Mutant::Mutant(u64 owner_tid, u32 init_recursion, bool use_ntsync)
+    : Object(ObjType::Mutant), owner(owner_tid), recursion(init_recursion) {
+    if (use_ntsync && ntsync::available())
+        ntsync_fd = ntsync::create_mutex(static_cast<u32>(owner_tid), init_recursion);
+}
+
+u64 Mutant::owner_now() const {
+    if (!cell && ntsync_fd >= 0) {
+        u32 ow = 0, rc = 0;
+        if (ntsync::mutex_read(ntsync_fd, &ow, &rc)) return ow;
+    }
+    return cell ? cell->owner : owner;
+}
+
+u32 Mutant::depth() const {
+    if (!cell && ntsync_fd >= 0) {
+        u32 ow = 0, rc = 0;
+        if (ntsync::mutex_read(ntsync_fd, &ow, &rc)) return rc;
+    }
+    return cell ? cell->recursion : recursion;
+}
 
 bool Mutant::signaled(Thread* t) const {
     u64 o = owner_now();
@@ -285,6 +398,10 @@ bool Mutant::signaled(Thread* t) const {
 
 void Mutant::consume(Thread* t) {
     u64 tid = t ? t->tid : 0;
+    if (!cell && ntsync_fd >= 0) {
+        ntsync::try_acquire(ntsync_fd, static_cast<u32>(tid));
+        return;
+    }
     if (cell) {
         cell->owner = tid;
         cell->recursion++;
@@ -295,6 +412,11 @@ void Mutant::consume(Thread* t) {
 }
 
 bool Mutant::drop(u64 tid, i32* before) {
+    if (!cell && ntsync_fd >= 0) {
+        if (!ntsync::mutex_unlock(ntsync_fd, static_cast<u32>(tid), before)) return false;
+        if (watched.load(std::memory_order_seq_cst) || waits.load(std::memory_order_seq_cst) > 0) wake_object(*this);
+        return true;
+    }
     ke::Guard g(cell != nullptr);
     if (owner_now() != tid) return false;
     if (before) *before = 1 - static_cast<i32>(depth());

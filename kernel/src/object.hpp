@@ -34,12 +34,16 @@ struct Object : std::enable_shared_from_this<Object> {
     virtual ~Object();
     ObjType type;
     ke::Cell* cell = nullptr;  // where its state is, once other processes use it too (ke.hpp)
+    int ntsync_fd = -1;        // optional /dev/ntsync fd while private to this process
     std::u16string name;  // full NT path for named objects
     u32 grantable = ~0u;   // what its security descriptor lets a handle to it have, where that is looked at
     Label label;           // as long as it has no cell
-    bool watched = false;  // a wait packet has or had it as its target (nt/iocp.cpp)
-    u32 waits = 0;         // how many waits of this process are for it, of those that wake_object looks through
+    std::atomic<bool> watched{false};  // a wait packet has or had it as its target (nt/iocp.cpp)
+    std::atomic<u32> waits{0};  // how many waits of this process are for it, of those that wake_object looks through
     const char* kind = nullptr;  // tells objects of the type Other apart: a constant of who made it
+
+    // Copies state out of ntsync_fd and closes it (e.g. before promoting to a shared Cell). Call under wait_mutex().
+    void detach_ntsync();
 
     // Waiting. Callers hold wait_mutex().
     virtual bool waitable() const { return false; }
@@ -109,9 +113,9 @@ struct ObjectWakeup {
     Thread* alert;
 };
 
-// Events, semaphores and mutants. Their state is here or in the cell; both under wait_mutex().
+// Events, semaphores and mutants. Their state is here, in ntsync_fd, or in the cell.
 struct Event : Object {
-    explicit Event(bool manual, bool state) : Object(ObjType::Event), manual(manual), local(state) {}
+    explicit Event(bool manual, bool state, bool use_ntsync = true);
     bool manual;
     bool local;
     bool get() const;
@@ -122,17 +126,18 @@ struct Event : Object {
 };
 
 struct Semaphore : Object {
-    Semaphore(int32_t count, int32_t max) : Object(ObjType::Semaphore), count(count), max(max) {}
+    Semaphore(int32_t count, int32_t max, bool use_ntsync = true);
     int32_t count, max;
     int32_t& value() const;
+    int32_t read_count() const;
     bool add(int32_t n, int32_t* before);  // false over the limit
     bool waitable() const override { return true; }
-    bool signaled(Thread*) const override { return value() > 0; }
-    void consume(Thread*) override { --value(); }
+    bool signaled(Thread*) const override { return read_count() > 0; }
+    void consume(Thread*) override;
 };
 
 struct Mutant : Object {
-    Mutant() : Object(ObjType::Mutant) {}
+    explicit Mutant(u64 owner_tid = 0, u32 init_recursion = 0, bool use_ntsync = true);
     u64 owner = 0;  // thread id
     u32 recursion = 0;
     bool abandoned = false;
