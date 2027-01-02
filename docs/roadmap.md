@@ -401,6 +401,14 @@ sync of VS Code's settings ([#1595](https://github.com/everettjf/PocketNT/issues
 
 ## 0.6.7: Games, Vulkan and Steam
 
+- **First of all, what krizky82 found**: code of x64 programs that was kept runs as if it was of the other kind, and they crash at random places from the second start on, Steam's
+  pages among them ([#1707](https://github.com/everettjf/PocketNT/issues/1707), [#1690](https://github.com/everettjf/PocketNT/pull/1690), perhaps [#1721](https://github.com/everettjf/PocketNT/issues/1721)). Then dumps of x64 programs that do not end ([#1708](https://github.com/everettjf/PocketNT/issues/1708)), a call that Direct3D 12 games need ([#1709](https://github.com/everettjf/PocketNT/issues/1709)), and
+  `DwmFlush`, which does not wait ([#1710](https://github.com/everettjf/PocketNT/issues/1710)).
+- **A debugger's breakpoints**: Visual Studio sees them as a wrong instruction, 4 bytes too early ([#1702](https://github.com/everettjf/PocketNT/issues/1702)).
+- **PocketNT stays in the phone's own storage**: on an SD card Android does not let it start its programs ([#1704](https://github.com/everettjf/PocketNT/issues/1704)).
+- **The desktop takes only the upper part of the screen**, as if the keyboard was still there ([#1722](https://github.com/everettjf/PocketNT/issues/1722)).
+- **ArtCraft's TextureCraft**: its example resets the GPU of a Pixel 10 Pro (PowerVR), and with *Touch for programs* turned on it does not hear the finger.
+- **Pull requests that wait for this version**: [#1685](https://github.com/everettjf/PocketNT/pull/1685), [#1686](https://github.com/everettjf/PocketNT/pull/1686), [#1687](https://github.com/everettjf/PocketNT/pull/1687), [#1689](https://github.com/everettjf/PocketNT/pull/1689), [#1690](https://github.com/everettjf/PocketNT/pull/1690), [#1691](https://github.com/everettjf/PocketNT/pull/1691), [#1696](https://github.com/everettjf/PocketNT/pull/1696), [#1697](https://github.com/everettjf/PocketNT/pull/1697), [#1703](https://github.com/everettjf/PocketNT/pull/1703), [#1705](https://github.com/everettjf/PocketNT/pull/1705), [#1706](https://github.com/everettjf/PocketNT/pull/1706), [#1715](https://github.com/everettjf/PocketNT/pull/1715), [#1716](https://github.com/everettjf/PocketNT/pull/1716), [#1717](https://github.com/everettjf/PocketNT/pull/1717). Those about memory, waiting and how programs start go in one by one.
 - **Steam** stays open and starts games ([#529](https://github.com/everettjf/PocketNT/issues/529)). People ask for it more than for anything else.
 - **Vulkan for Windows programs** in real games ([#717](https://github.com/everettjf/PocketNT/issues/717), [#1038](https://github.com/everettjf/PocketNT/issues/1038)).
 - **Playing by touch**: looking around with the right button held, and keys on the screen that can be chosen freely (from Telegram), the mouse in first-person games ([#1203](https://github.com/everettjf/PocketNT/issues/1203)), games that do not react to the gamepad on the screen ([#971](https://github.com/everettjf/PocketNT/issues/971)), and layouts of it that can be saved ([#1010](https://github.com/everettjf/PocketNT/issues/1010)).
@@ -424,7 +432,7 @@ sync of VS Code's settings ([#1595](https://github.com/everettjf/PocketNT/issues
 - SCP: Containment Breach (from Discord): white boxes in place of its font, and then a *Memory Access Violation*. It is made with Blitz3D, for DirectX 7.
 - MPEG-1 films in 32-bit games ([#1476](https://github.com/everettjf/PocketNT/pull/1476)): Windows' decoder refuses the film there, after it has asked `CompPkgSup.dll`, and on x64 computers. On phones ARM64 and x64 programs play them. If that is a question of its licence,
   it stays so.
-- Warcraft III with `-opengl` is drawn wrong on an Adreno 619, its menu too (from Telegram, with a log). It was so in 0.6.3 and is in 0.6.5. Without `-opengl` it stays white, and without the GPU it is right.
+- Warcraft III with `-opengl` is drawn wrong on an Adreno 619, its menu too (from Telegram, with a log). It was so in 0.6.3 and is in 0.6.5. Without `-opengl` it stays white, and without the GPU it is right. With `-window` it is right, too, so what is wrong is the full screen of its own (found by chui ran).
 - **Windows that are transparent**: ArkMates, a pet on the desktop made with Electron and WebGL, stands in a black box on an Adreno ([#1669](https://github.com/everettjf/PocketNT/issues/1669)).
 - Fonts with PostScript outlines (`.otf`) in GDI and in the font viewer ([#1684](https://github.com/everettjf/PocketNT/issues/1684)).
 - Blox7 reads from where nothing is, again and again ([#1680](https://github.com/everettjf/PocketNT/issues/1680)). 0.6.6 only keeps the log small.
